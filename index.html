@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self' https: http://localhost:*; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <title>ההוצאות שלי</title>
 <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#11141b" media="(prefers-color-scheme: dark)">
@@ -107,7 +109,19 @@ nav.tabs button[aria-current="page"]{color:var(--accent);font-weight:700}
 .toast{position:fixed;inset-inline:12px;bottom:calc(78px + env(safe-area-inset-bottom));z-index:30;
   background:var(--text);color:var(--bg);border-radius:14px;padding:12px 14px;text-align:center;
   max-width:536px;margin-inline:auto;overflow-wrap:anywhere}
+.toast{pointer-events:none}
+#sheet:not(:empty)~.toast{bottom:auto;top:calc(12px + env(safe-area-inset-top))}
 .toast.bad{background:var(--danger);color:#fff}
+.wide{width:100%}
+.gap{margin-top:12px}
+.row2{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.row2>button{flex:1 1 120px}
+.st{margin:6px 0;font-weight:700}
+.st.ok{color:var(--ok)}
+.st.bad{color:var(--danger)}
+.addr{overflow-wrap:anywhere}
+.ind{display:block;width:100%;background:transparent;color:var(--muted);font-size:15px;text-align:center}
+.ind.bad{color:var(--danger)}
 [hidden]{display:none!important}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 </style>
@@ -119,6 +133,8 @@ nav.tabs button[aria-current="page"]{color:var(--accent);font-weight:700}
 <div id="toast" class="toast" role="status" hidden></div>
 <noscript><main><p>האפליקציה צריכה JavaScript כדי לעבוד.</p></main></noscript>
 <script src="logic.js"></script>
+<script src="sync-core.js"></script>
+<script src="sync.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -253,7 +253,7 @@
     }
     if (file.version !== 1) return { ok: false, reason: 'version' };
     if (!Array.isArray(file.expenses)) return { ok: false, reason: 'shape' };
-    var byId = {};
+    var byId = Object.create(null);          // ids come from a file; a name like "constructor" is only a name
     state.expenses.forEach(function (e, i) { byId[e.id] = i; });
     var list = state.expenses.slice();
     var added = 0, updated = 0, skipped = 0;

@@ -2,6 +2,8 @@
 (function () {
   'use strict';
   var P = window.PExp;
+  var Core = window.SyncCore;    // may be missing if an update was only partly downloaded: entry must still work
+  var sync = null;
   var esc = P.esc;
   var KEY = 'pexp.v1';
   var HINT_KEY = 'pexp.hint';
@@ -18,6 +20,9 @@
   var draft = { cat: '', date: P.localDateStr(new Date()), dateAuto: true, amount: '', note: '', err: '' };
   var installEvent = null;
   var toastTimer = 0;
+  var lastRaw = null;            // what storage held when S was last read or written
+  var pairCode = '';             // the code shown in the connection sheet; kept in memory only
+  var pairBusy = false;
 
   /* ---------- storage ---------- */
   function load() {
@@ -25,7 +30,7 @@
     try { raw = localStorage.getItem(KEY); }
     catch (e) { readOnly = true; notices.push({ bad: true, text: 'הדפדפן לא מאפשר לשמור נתונים במכשיר, אז הוצאות לא יישמרו. בדקו שאתם לא במצב גלישה פרטית.' }); return; }
     var r = P.parseStored(raw);
-    S = r.state;
+    S = r.state; lastRaw = raw;
     if (r.corrupt) {
       var aside = KEY + '.corrupt.' + Date.now();
       try {
@@ -39,15 +44,30 @@
     if (!draft.cat) draft.cat = S.lastCat || P.DEFAULT_CATS[0].id;
   }
 
+  /* The browser tab and the installed app can be open together and share storage: take the newest copy before changing it. */
+  function refresh() {
+    if (readOnly) return false;
+    var raw = null;
+    try { raw = localStorage.getItem(KEY); } catch (e) { return false; }
+    if (raw === null || raw === lastRaw) return false;
+    var r = P.parseStored(raw);
+    if (r.corrupt) return false;
+    S = r.state; lastRaw = raw;
+    return true;
+  }
+
   function persist(next) {
     if (readOnly) { toast('לא ניתן לשמור כרגע: הנתונים השמורים פגומים.', true); return false; }
     try {
-      localStorage.setItem(KEY, JSON.stringify(next));
+      var raw = JSON.stringify(next);
+      localStorage.setItem(KEY, raw);
+      lastRaw = raw;
     } catch (e) {
       toast('השמירה נכשלה, ההוצאה לא נשמרה. ייתכן שהמקום במכשיר אזל.', true);
       return false;
     }
     S = next;
+    if (sync) sync.kick();          // in the background; saving never waits for it
     return true;
   }
 
@@ -85,13 +105,132 @@
     return S.expenses.filter(function (e) { return e.updatedAt > since; }).length;
   }
 
+  /* ---------- connection to the computer ---------- */
+  function syncStatus() {
+    try { if (sync) return sync.status(); } catch (e) { /* treated as not connected */ }
+    return { connected: false, problem: '', lastOkAt: 0, waiting: 0, stuck: 0, sending: false };
+  }
+  function whenTxt(ms) {
+    var d = new Date(ms), t = ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    return (P.localDateStr(d) === P.localDateStr(new Date()) ? 'היום' : 'ב-' + d.getDate() + '.' + (d.getMonth() + 1)) + ' בשעה ' + t;
+  }
+  function waitTxt(n) { return n === 1 ? 'הוצאה אחת ממתינה לשליחה למחשב' : n + ' הוצאות ממתינות לשליחה למחשב'; }
+
+  function syncIndHtml() {
+    var s = syncStatus();
+    if (!s.connected) return '';
+    if (s.problem === 'revoked') return '<button type="button" class="ind bad" data-act="goto-more">החיבור בוטל, צריך לחבר מחדש</button>';
+    if (!s.waiting || s.sending) return '';
+    return '<button type="button" class="ind" data-act="goto-more">⏳ ' + esc(waitTxt(s.waiting)) + '</button>';
+  }
+
+  function pairFormHtml() {
+    return '<label class="f">הקוד מהמחשב<input id="pair" type="text" dir="ltr" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="2000"></label>' +
+      '<p class="err" id="pair-err" role="alert"></p>' +
+      '<div class="gap"><button type="button" class="primary" data-act="pair-paste">חיבור</button></div>';
+  }
+  function syncCardHtml() {
+    if (!sync) return '<b>חיבור למחשב</b><p class="muted">החיבור עוד לא זמין. סגרו את האפליקציה ופתחו אותה שוב כשיש אינטרנט.</p>';
+    var s = syncStatus(), h = '<b>חיבור למחשב</b>';
+    if (!s.connected) {
+      return h + '<p class="st">לא מחובר</p>' +
+        '<p class="muted">כדי שההוצאות יעברו למחשב לבד, הדביקו כאן את הקוד שמופיע בפיננסי PRO תחת ״חיבור לטלפון״.</p>' + pairFormHtml();
+    }
+    if (s.problem === 'revoked') {
+      return h + '<p class="st bad">החיבור בוטל, צריך לחבר מחדש</p>' +
+        '<p class="muted">ההוצאות שמורות בטלפון. הדביקו קוד חדש מפיננסי PRO, תחת ״חיבור לטלפון״.</p>' + pairFormHtml() +
+        '<div class="gap"><button type="button" class="danger wide" data-act="unpair-ask">ניתוק</button></div>';
+    }
+    h += s.lastOkAt ? '<p class="st ok">מחובר</p>' : '<p class="st">הקוד נשמר, עוד לא הצלחנו להתחבר</p>';
+    h += '<p class="muted">' + (s.lastOkAt ? 'הוצאות עוברות לפיננסי PRO לבד. עבר בהצלחה ' + esc(whenTxt(s.lastOkAt)) + '.' : 'ננסה שוב לבד. אם זה נמשך, בדקו שהקוד הועתק במלואו.') + '</p>';
+    if (s.waiting) h += '<p class="muted">' + esc(waitTxt(s.waiting)) + '.</p>'; else if (s.lastOkAt) h += '<p class="muted">הכול נשלח.</p>';
+    if (s.problem === 'full') h += '<p class="muted">אין מקום להוצאות נוספות עד שפיננסי PRO ייפתח במחשב.</p>';
+    else if (s.problem && s.lastOkAt) h += '<p class="muted">אין כרגע קשר. ננסה שוב לבד.</p>';
+    if (s.stuck) h += '<p class="muted">יש הוצאות שלא ניתן לשלוח (' + s.stuck + '). אפשר להעביר אותן עם קובץ.</p>';
+    return h + '<div class="row2"><button type="button" class="ghost" data-act="resend">שלח הכול שוב</button>' +
+      '<button type="button" class="danger" data-act="unpair-ask">ניתוק</button></div>';
+  }
+
+  var lastCard = '';
+  /* Refreshes only the connection parts, so typing elsewhere on the screen is never disturbed. */
+  function syncChanged() {
+    var ind = document.getElementById('sync-ind'), card = document.getElementById('sync-card');
+    if (ind) { var i = syncIndHtml(); if (ind.innerHTML !== i) ind.innerHTML = i; }
+    if (card) {
+      var h = syncCardHtml(), field = document.getElementById('pair');
+      if (h === lastCard || pairBusy || (field && field.value && h.indexOf('id="pair"') > 0)) return;
+      card.innerHTML = lastCard = h;
+    }
+  }
+
+  function pairSheet(code) {
+    var c = Core && Core.parseCode(code);
+    if (!c) { toast('הקוד לא שלם, כדאי להעתיק אותו שוב', true); return; }
+    cancelPair();
+    pairCode = code;
+    var toApp = isIos() && !isStandalone();
+    var connect = '<div class="gap"><button type="button" class="' + (toApp ? 'ghost wide' : 'primary') + '" data-act="pair-go">' + (toApp ? 'חיבור כאן בדפדפן' : 'חיבור') + '</button></div>';
+    var copy = '<div class="gap"><button type="button" class="' + (toApp ? 'primary' : 'ghost wide') + '" data-act="pair-copy">העתק קוד</button></div>';
+    var how = '<p class="muted">' + (toApp ? 'באייפון' : 'האפליקציה כבר במסך הבית של אייפון?') +
+      ' העתיקו את הקוד, פתחו את האפליקציה ממסך הבית והדביקו אותו תחת ״עוד״.</p>';
+    sheetEl.innerHTML = '<div class="overlay"><div class="sheet" role="dialog" aria-modal="true" aria-label="חיבור למחשב">' +
+      '<h1>חיבור למחשב</h1>' +
+      '<p>אחרי החיבור, ההוצאות מהטלפון יעברו לפיננסי PRO לבד.</p>' +
+      (syncStatus().connected ? '<p><b>זה יחליף את החיבור הקיים.</b></p>' : '') +
+      '<p class="muted">חברו רק אם הקוד הגיע מהמחשב שלכם. הכתובת: <bdi dir="ltr" class="addr">' + esc(c.origin.replace(/^https:\/\//, '')) + '</bdi></p>' +
+      (toApp ? how + copy + connect : connect + how + copy) +
+      '<div id="pair-manual"></div><p class="err" id="pair-err" role="alert"></p>' +
+      '<div class="gap"><button type="button" class="ghost wide" data-act="pair-cancel">ביטול</button></div></div></div>';
+  }
+
+  /* From here on nothing of the connection being made is saved or sent, whatever arrives later. */
+  function cancelPair() { pairCode = ''; pairBusy = false; if (sync) sync.cancelConnect(); }
+
+  function pairWith(code, btn, fromSheet) {
+    var errEl = document.getElementById('pair-err');
+    if (!sync || pairBusy) return;
+    if (!Core.parseCode(code)) { errEl.textContent = 'הקוד לא שלם, כדאי להעתיק אותו שוב'; return; }
+    pairBusy = true; btn.disabled = true; btn.textContent = 'מתחבר…'; errEl.textContent = '';
+    sync.connect(code).then(function (r) {
+      if (r.reason === 'cancelled') return;
+      pairBusy = false; btn.disabled = false; btn.textContent = 'חיבור';
+      if (!r.ok) {
+        errEl.textContent = r.reason === 'revoked' ? 'הקוד הזה כבר לא בתוקף. קחו קוד חדש מפיננסי PRO.'
+          : r.reason === 'storage' ? 'לא הצלחנו לשמור את החיבור במכשיר. ייתכן שהמקום אזל.' : 'הקוד לא תקין. העתיקו אותו שוב, במלואו.';
+        return;
+      }
+      if (fromSheet) { pairCode = ''; closeSheet(); }
+      askPersistent();
+      toast(r.later ? 'הקוד נשמר. נתחבר לבד כשיהיה קשר.' : 'מחובר');
+      if (view !== 'add') { lastCard = ''; render(); } else syncChanged();
+    });
+  }
+
+  function copyPair() {
+    function manual() {
+      document.getElementById('pair-manual').innerHTML = '<label class="f">סמנו והעתיקו<input id="pair-out" type="text" dir="ltr" readonly value="' + esc(pairCode) + '"></label>';
+      var el = document.getElementById('pair-out'); el.focus(); el.select();
+    }
+    try { navigator.clipboard.writeText(pairCode).then(function () { toast('הקוד הועתק'); }, manual); } catch (e) { manual(); }
+  }
+
+  /* A pairing link: take the code out of the address (and the history) at once, then ask. */
+  function takePairLink() {
+    var m = /^#pair=(.*)$/.exec(location.hash);
+    if (!m) return;
+    try { history.replaceState(null, '', location.pathname); } catch (e) { location.hash = ''; }
+    if (window.top !== window.self) return;          // never ask from inside someone else's page
+    if (!sync) { toast('החיבור עוד לא זמין. נסו שוב בעוד רגע.', true); return; }
+    pairSheet(m[1]);
+  }
+
   function bannersHtml() {
     var h = '';
     notices.forEach(function (n, i) {
       h += '<div class="banner bad" role="alert"><span class="msg">' + esc(n.text) + '</span>' +
         '<button type="button" data-act="dismiss-notice" data-i="' + i + '">הבנתי</button></div>';
     });
-    if (P.needsReminder(S, Date.now())) {
+    if (!syncStatus().connected && P.needsReminder(S, Date.now())) {
       h += '<div class="banner"><span class="msg">יש שינויים שעוד לא נשלחו למחשב. כדאי לשלוח אותם.</span>' +
         '<button type="button" class="primary" style="width:auto;min-height:44px;font-size:16px" data-act="send">שלח למחשב</button></div>';
     }
@@ -131,7 +270,7 @@
       '</div>' +
       '<p class="err" id="err" role="alert">' + esc(draft.err) + '</p>' +
       '<div style="margin-top:12px"><button type="button" class="primary" data-act="save">שמירה</button></div>' +
-      '</div>';
+      '</div><div id="sync-ind">' + syncIndHtml() + '</div>';
   }
 
   function renderMonth() {
@@ -176,11 +315,17 @@
     var n = unsentCount();
     var last = S.lastSentAt ? new Date(S.lastSentAt) : null;
     var sentTxt = last ? 'נשלח לאחרונה ב-' + last.getDate() + '.' + (last.getMonth() + 1) + '.' + last.getFullYear() : 'עוד לא נשלח למחשב';
+    var on = syncStatus().connected;
+    lastCard = syncCardHtml();
     var h = bannersHtml() + '<h1>עוד</h1>' +
-      '<div class="card"><b>שליחה למחשב</b>' +
+      '<div class="card" id="sync-card">' + lastCard + '</div>' +
+      (on ? '<div class="card"><b>קובץ גיבוי</b>' +
+      '<p class="muted">קובץ עם כל ההוצאות, לשמירה בצד או להעברה ידנית לפיננסי PRO.</p>' +
+      '<button type="button" class="ghost wide" data-act="send">יצירת קובץ</button></div>'
+      : '<div class="card"><b>שליחה למחשב</b>' +
       '<p class="muted">יוצר קובץ עם כל ההוצאות ושולח אותו. אחר כך מייבאים אותו בפיננסי PRO במחשב.</p>' +
       '<p class="muted">' + esc(sentTxt) + (n ? ' · ' + n + ' שינויים שעוד לא נשלחו' : ' · הכול נשלח') + '</p>' +
-      '<button type="button" class="primary" data-act="send">שלח למחשב</button></div>' +
+      '<button type="button" class="primary" data-act="send">שלח למחשב</button></div>') +
       '<div class="card"><b>שחזור מקובץ</b>' +
       '<p class="muted">לטלפון חדש, או אם משהו אבד: בחרו קובץ הוצאות ששלחתם בעבר. ההוצאות הקיימות בטלפון לא נמחקות.</p>' +
       '<button type="button" class="ghost" style="width:100%" data-act="restore">בחירת קובץ</button>' +
@@ -230,6 +375,7 @@
       return;
     }
     draft.err = ''; errEl.textContent = '';
+    refresh();
     var next = P.addExpense(S, { date: draft.date, cat: draft.cat, amount: amt, note: draft.note }, Date.now());
     if (!persist(next)) return;       // failure is shown by persist(); the draft stays
     askPersistent();
@@ -240,6 +386,7 @@
   }
 
   function openEdit(id) {
+    refresh();
     var e = null;
     S.expenses.forEach(function (x) { if (x.id === id) e = x; });
     if (!e) return;
@@ -259,7 +406,7 @@
     var el = document.getElementById('e-amt'); if (el) el.focus();
   }
   function catIsKnown(id) { return P.allCats(S).some(function (c) { return c.id === id; }); }
-  function closeSheet() { sheetEl.innerHTML = ''; }
+  function closeSheet() { if (pairCode) cancelPair(); sheetEl.innerHTML = ''; }
 
   function editSave(id) {
     var amt = P.parseAmount(document.getElementById('e-amt').value);
@@ -267,6 +414,7 @@
     var errEl = document.getElementById('e-err');
     if (amt == null) { errEl.textContent = 'הזינו סכום תקין, למשל 42.5.'; return; }
     if (!P.isRealDate(date)) { errEl.textContent = 'בחרו תאריך.'; return; }
+    refresh();
     var next = P.updateExpense(S, id, {
       amount: amt, date: date, cat: document.getElementById('e-cat').value, note: document.getElementById('e-note').value
     }, Date.now());
@@ -279,6 +427,7 @@
     btn.setAttribute('data-act', 'del-do');
   }
   function delDo(id) {
+    refresh();
     if (!persist(P.deleteExpense(S, id, Date.now()))) return;
     closeSheet(); toast('ההוצאה נמחקה'); render();
   }
@@ -295,6 +444,7 @@
   }
   function catSave() {
     var name = document.getElementById('c-name').value, icon = document.getElementById('c-icon').value;
+    refresh();
     var next = P.addCategory(S, { name: name, icon: icon });
     if (next === S) { document.getElementById('c-err').textContent = name.trim() ? 'כבר יש קטגוריה בשם הזה.' : 'כתבו שם לקטגוריה.'; return; }
     if (!persist(next)) return;
@@ -304,6 +454,7 @@
   }
 
   function markSent(now) {
+    refresh();
     var next = {}; for (var k in S) next[k] = S[k];
     next.lastSentAt = now.getTime();
     if (!persist(next)) toast('הקובץ נשלח, אבל לא הצלחנו לסמן זאת. התזכורת עלולה להופיע שוב.', true);
@@ -318,6 +469,7 @@
   }
 
   function send() {
+    refresh();
     var now = new Date();
     var text = JSON.stringify(P.exportPayload(S, now));
     var name = P.exportFileName(now);
@@ -351,6 +503,7 @@
     rd.onload = function () {
       var obj;
       try { obj = JSON.parse(String(rd.result)); } catch (e) { toast('זה לא קובץ הוצאות תקין.', true); return; }
+      refresh();
       var r = P.mergeImport(S, obj);
       if (!r.ok) {
         toast(r.reason === 'version' ? 'הקובץ מגרסה חדשה יותר של האפליקציה, ולכן לא נטען.' : 'זה לא קובץ הוצאות שנשלח מהאפליקציה.', true);
@@ -381,6 +534,17 @@
     else if (act === 'prev') { month = P.shiftMonth(month, -1); render(); }
     else if (act === 'next') { month = P.shiftMonth(month, 1); render(); }
     else if (act === 'goto-add') { view = 'add'; render(); }
+    else if (act === 'goto-more') { readDraft(); view = 'more'; render(); window.scrollTo(0, 0); }
+    else if (act === 'pair-paste') pairWith(document.getElementById('pair').value, t, false);
+    else if (act === 'pair-go') pairWith(pairCode, t, true);
+    else if (act === 'pair-copy') copyPair();
+    else if (act === 'pair-cancel') closeSheet();
+    else if (act === 'unpair-ask') { t.textContent = 'בטוחים? לחצו שוב'; t.setAttribute('data-act', 'unpair-do'); }
+    else if (act === 'unpair-do') { cancelPair(); if (sync.disconnect()) { toast('נותק. ההוצאות נשארו בטלפון.'); render(); } else toast('הניתוק לא נשמר. נסו שוב.', true); }
+    else if (act === 'resend') {
+      toast('שולחים שוב את כל ההוצאות');
+      sync.resendAll().then(function (ok) { if (!ok) toast('לא הצלחנו להתחיל שליחה מחדש. ייתכן שהמקום במכשיר אזל.', true); });
+    }
     else if (act === 'edit') openEdit(t.getAttribute('data-id'));
     else if (act === 'close-sheet-btn') closeSheet();
     else if (act === 'edit-save') editSave(t.closest('.sheet').getAttribute('data-id'));
@@ -406,8 +570,17 @@
     else if (ev.key === 'Enter' && ev.target && (ev.target.id === 'amt' || ev.target.id === 'note')) { ev.preventDefault(); save(); }
   });
 
+  window.addEventListener('online', function () { if (sync) sync.kick(true); });
+  window.addEventListener('hashchange', takePairLink);
+  window.addEventListener('storage', function (ev) {
+    if (ev.key === KEY) { if (refresh() && view !== 'add' && !sheetEl.firstChild) render(); }
+    else if (sync && (ev.key === window.PExpSync.KEY || ev.key === null)) sync.reload();
+  });
+
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible') return;
+    if (refresh() && view !== 'add' && !sheetEl.firstChild) render();
+    if (sync) { sync.reload(); sync.kick(true); }
     var today = P.localDateStr(new Date());
     if (draft.dateAuto && draft.date !== today) { draft.date = today; if (view === 'add' && !sheetEl.firstChild) { readDraftNoDate(); render(); } }
   });
@@ -422,11 +595,24 @@
 
   /* ---------- start ---------- */
   load();
+  if (Core && window.PExpSync && window.crypto && window.crypto.subtle) {
+    try {
+      sync = window.PExpSync.createSync({
+        core: Core, storage: window.localStorage, fetch: function (u, o) { return window.fetch(u, o); },
+        getPayload: function () { refresh(); return P.exportPayload(S, new Date()); },
+        now: function () { return Date.now(); },
+        setTimer: function (f, ms) { return setTimeout(f, ms); }, clearTimer: function (t) { clearTimeout(t); },
+        onChange: syncChanged
+      });
+    } catch (e) { sync = null; }     // the file way still works
+  }
   render();
+  takePairLink();
+  if (sync) sync.kick(true);
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', function () {
       navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
-        try { reg.update(); } catch (e) { /* ignore */ }
+        reg.update().catch(function () { /* offline: checked again next time */ });
       }, function () { /* offline use unavailable; the app still works online */ });
     });
   }
